@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 
 const UNITS = [
   { id:"P1L1", label:"P1-L1", zh:"L1 生命階段", part:"P1" },
@@ -2071,8 +2071,8 @@ const WORDS = [
   {id:1729,word:"flora",ph:"/ˈflɔːrə/",pos:"n.",en:"the plants of a particular region",zh:"植物群",ex:"Eco-tourism promotes the sustainability of both fauna and flora in some of the world's most bio-diverse environments.",exZh:"生態旅遊促進了世界上一些最具生物多樣性環境中動物群和植物群的永續性。",diff:3,unit:"EXTL9"},
 ];
 
-export function getWordsByUnit(unitId) { return WORDS.filter(w => w.unit === unitId); }
-export function getWordsByPart(partId) { return WORDS.filter(w => UNIT_PART[w.unit] === partId); }
+const TIMEOUT_DMG = 25;   // HP lost when time runs out (matches the on-screen text)
+const WRONG_DMG = 25;     // HP lost on a wrong answer
 
 
 function initSRS(){return Object.fromEntries(WORDS.map(w=>[w.id,{ef:2.5,interval:1,reps:0,nextReview:Date.now()-1,lastScore:null}]));}
@@ -2107,58 +2107,132 @@ const cs=(extra={})=>({background:C.card,border:`1px solid ${C.border}`,borderRa
 
 
 // ── TTS SPEECH ─────────────────────────────────────────────────
-// 女聲優先順序（自然度由高到低）
-const FEMALE_VOICE_NAMES = [
-  "samantha",      // macOS/iOS 最自然女聲
-  "karen",         // Australian English female
-  "victoria",      // macOS female
-  "serena",        // British female
-  "moira",         // Irish English female
-  "kate",          // British female
-  "susan",         // generic female
-  "google us english", // Chrome 女聲
-  "microsoft zira",    // Windows female
-  "female",
-];
+// 語音選擇：單字庫用的是英式音標（/ɒ/、/ɜː/）且拼寫為英式，因此優先英式英語；
+// 其次美式/澳式。品質關鍵字（Enhanced / Premium / Natural / Neural）加分，
+// 並排除 macOS 的搞笑語音（Bells、Zarvox…），避免被誤選。
+const VOICE_QUALITY_KEYWORDS = ["enhanced","premium","natural","neural","samantha","ava","allison","zoe","jenny","aria","sonia","serena","karen","moira","kate","victoria","google uk english","google us english","microsoft libby","microsoft sonia","microsoft ryan"];
+const VOICE_NOVELTY = ["bells","bahh","boing","bubbles","cellos","albert","fred","junior","kathy","ralph","organ","zarvox","trinoids","whisper","superstar","deranged","good news","bad news","hysterical","wobble","princess","grandma","grandpa","eddy","flo","reed","sandy","shelley","rocko","pipe organ"];
 
-function pickFemaleVoice(){
+function scoreVoice(v){
+  const name = v.name.toLowerCase();
+  if(!v.lang || !v.lang.toLowerCase().startsWith("en")) return -Infinity;
+  if(VOICE_NOVELTY.some(k=>name.includes(k))) return -Infinity;
+  const lang = v.lang.toLowerCase();
+  // 口音分數要明顯大於品質加分：英式語音（即使是基本版）優先於美式 Enhanced
+  let s = lang==="en-gb" ? 60 : lang==="en-au" || lang==="en-ie" ? 40 : lang==="en-us" ? 30 : 5;
+  const q = VOICE_QUALITY_KEYWORDS.find(k=>name.includes(k));
+  if(q) s += 10;
+  // 本地語音（離線可用）小幅加分；網路語音（如 Google）音質較自然，線上時優先，
+  // 離線時會靜音，所以離線時扣分改用本地語音
+  if(v.localService) s += 3;
+  else if(typeof navigator !== "undefined" && navigator.onLine === false) s -= 15;
+  return s;
+}
+
+let cachedVoice = undefined;   // undefined = 尚未挑選；null = 沒有可用語音
+function getVoice(){
+  if(cachedVoice !== undefined) return cachedVoice;
   const voices = window.speechSynthesis.getVoices();
-  const engVoices = voices.filter(v=>v.lang.startsWith("en"));
-  // 優先：名稱含女聲關鍵字的英語語音
-  for(const kw of FEMALE_VOICE_NAMES){
-    const v = engVoices.find(v=>v.name.toLowerCase().includes(kw));
-    if(v) return v;
-  }
-  // 退而求其次：任何英語語音
-  return engVoices.find(v=>v.localService) || engVoices[0] || null;
+  if(voices.length === 0) return null;            // 語音列表尚未載入，先不快取
+  let best = null, bestScore = -Infinity;
+  for(const v of voices){ const s = scoreVoice(v); if(s > bestScore){ best = v; bestScore = s; } }
+  cachedVoice = bestScore > -Infinity ? best : null;
+  return cachedVoice;
 }
 
-function speak(text, rate=0.85){
-  if(!window.speechSynthesis) return;
-  window.speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text);
-  u.lang = "en-US";
-  u.rate = rate;
-  u.pitch = 1.1;  // 略高音調偏向女聲
-  const doSpeak = () => {
-    const voice = pickFemaleVoice();
+// 長句在子句處分段（逗號、分號、冒號），段與段之間停頓，聽起來像人說話的換氣
+function splitPhrases(text){
+  const parts = text.split(/(?<=[,;:])\s+/);
+  const merged = [];
+  for(const p of parts){
+    const prev = merged[merged.length-1];
+    if(prev !== undefined && (p.split(/\s+/).length < 3 || prev.split(/\s+/).length < 3)){
+      merged[merged.length-1] = prev + " " + p;
+    } else merged.push(p);
+  }
+  return merged;
+}
+
+// 段落之間的停頓：分號、冒號後停久一點（像說話時的換氣），逗號後短停
+function phrasePause(text){ return /[;:]\s*$/.test(text) ? 320 : 200; }
+// ── 朗讀設定（速度、重複次數）：由「設定」頁調整，存在 localStorage ──
+const SPEED_OPTIONS = [0.5, 0.8, 1, 1.25, 1.5];
+const REPEAT_OPTIONS = [1, 2, 3, 4, 5];
+function loadTtsCfg(){
+  try{
+    const s = JSON.parse(localStorage.getItem("ielts_tts") || "null");
+    if(s && SPEED_OPTIONS.includes(s.speed) && REPEAT_OPTIONS.includes(s.repeat)) return s;
+  }catch(e){}
+  return { speed: 1, repeat: 1 };
+}
+const ttsCfg = loadTtsCfg();
+function saveTtsCfg(patch){
+  Object.assign(ttsCfg, patch);
+  try{ localStorage.setItem("ielts_tts", JSON.stringify(ttsCfg)); }catch(e){}
+  return { ...ttsCfg };
+}
+
+let speakSession = 0;
+let phraseTimer = null;
+
+// rate: 該內容的基礎語速；實際語速 = 基礎語速 × 使用者設定的速度
+// opts.repeat: 整句重複次數（含第一次），段落之間與重複之間都會停頓
+function speak(text, rate=0.92, opts={}){
+  const synth = window.speechSynthesis;
+  if(!synth) return;
+  synth.cancel();
+  clearTimeout(phraseTimer);
+  const session = ++speakSession;
+  const effRate = Math.min(2, Math.max(0.1, rate * ttsCfg.speed));
+  const repeat = opts.repeat || 1;
+
+  // 展開成朗讀清單：每段一筆，附帶播完後要停多久
+  const chunks = splitPhrases(text);
+  const seq = [];
+  for(let r = 0; r < repeat; r++){
+    chunks.forEach((c, idx) => {
+      const last = idx === chunks.length - 1;
+      seq.push({ text: c, pause: last ? (r < repeat - 1 ? 900 : 0) : phrasePause(c) });
+    });
+  }
+
+  // useVoice=false 時改用瀏覽器預設語音重試（指定語音失敗時，例如網路語音斷線）
+  const run = (i, useVoice=true) => {
+    if(session !== speakSession || i >= seq.length) return;
+    const item = seq[i];
+    const u = new SpeechSynthesisUtterance(item.text);
+    const voice = useVoice ? getVoice() : null;
+    u.lang = voice ? voice.lang : "en-GB";
     if(voice) u.voice = voice;
-    window.speechSynthesis.speak(u);
+    u.rate = effRate;
+    u.pitch = 1.0;     // 不強行拉高音調，避免失真
+    u.volume = 1;
+    u.onend = () => { phraseTimer = setTimeout(() => run(i+1), item.pause); };
+    u.onerror = () => {
+      if(voice) run(i, false);                       // 指定語音失敗 → 同一段用預設語音重試
+      else run(i+1);                                 // 預設語音也失敗 → 跳過這一段
+    };
+    synth.speak(u);
   };
-  // 語音列表可能尚未載入，監聽 voiceschanged
-  if(window.speechSynthesis.getVoices().length > 0){
-    doSpeak();
+
+  if(synth.getVoices().length > 0){
+    run(0);
   } else {
-    window.speechSynthesis.addEventListener("voiceschanged", doSpeak, { once: true });
+    // 語音列表還沒載入：等 voiceschanged，最多等 1 秒後直接用預設語音
+    let started = false;
+    const start = () => { if(!started){ started = true; run(0); } };
+    synth.addEventListener("voiceschanged", start, { once: true });
+    setTimeout(start, 1000);
   }
 }
 
-function SpeakBtn({ text, rate=0.85, size=16 }){
-  const [active, setActive] = React.useState(false);
+// sentence=true 的按鈕（例句）會套用「重複次數」設定；單字只唸一次
+function SpeakBtn({ text, rate=0.85, size=16, sentence=false }){
+  const [active, setActive] = useState(false);
   const handleClick = (e) => {
     e.stopPropagation();
     setActive(true);
-    speak(text, rate);
+    speak(text, rate, { repeat: sentence ? ttsCfg.repeat : 1 });
     setTimeout(()=>setActive(false), 2000);
   };
   return(
@@ -2192,8 +2266,46 @@ const ACHIEVEMENTS_DEF = [
   {id:"lvl10",   icon:"🌟",  name:"詞彙大師",   desc:"達到 10 級"},
   {id:"survive", icon:"🛡️", name:"鋼鐵意志",   desc:"HP<20仍獲勝"},
 ];
+// One row in the word book. Memoized so toggling one card does not re-render the whole list.
+const WordCard = React.memo(function WordCard({ w, sd, starred, open, onToggle, onStar }){
+  const mastered=sd.reps>=3;
+  const due=sd.nextReview<=Date.now();
+  const unit=UNITS.find(u=>u.id===w.unit);
+  return(<div style={cs({borderColor:mastered?C.green+"55":due?C.gold+"44":C.border,cursor:"pointer"})} onClick={()=>onToggle(w.id)}>
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
+      <div style={{display:"flex",alignItems:"center",gap:4,flexWrap:"wrap"}}>
+        <span style={{fontSize:26,fontWeight:"bold",color:C.text}}>{w.word}</span>
+        <SpeakBtn text={w.word} rate={0.85} size={22}/>
+        <span style={{fontSize:14,color:C.goldDim}}>{w.pos}</span>
+        {mastered&&<span style={{fontSize:12,color:C.green}}>✓熟練</span>}
+        {due&&!mastered&&<span style={{fontSize:12,color:C.gold}}>⏰待複習</span>}
+      </div>
+      <div style={{display:"flex",gap:5,alignItems:"center"}}>
+        <span style={pill(w.diff>=4?C.red:w.diff>=3?C.gold:C.green,13)}>{"★".repeat(w.diff)}</span>
+        <button onClick={e=>{e.stopPropagation();onStar(w.id);}} style={{background:"none",border:"none",color:starred?C.gold:C.textFaint,fontSize:22,cursor:"pointer",padding:0,lineHeight:1}}>{starred?"★":"☆"}</button>
+      </div>
+    </div>
+    <div style={{fontSize:15,color:C.textDim,marginTop:2}}>{w.ph}</div>
+    <div style={{fontSize:20,color:C.gold,marginTop:6,fontWeight:"600"}}>{w.zh}</div>
+    {open&&<div style={{marginTop:10,paddingTop:10,borderTop:`1px solid ${C.border}`}}>
+      <div style={{fontSize:17,color:C.text,lineHeight:1.7,marginBottom:10}}>{w.en}</div>
+      <div style={{marginBottom:10}}>
+        <div style={{fontSize:15,color:C.textDim,fontStyle:"italic",lineHeight:1.7,display:"flex",alignItems:"flex-start",gap:4}}>
+          <span style={{flex:1}}>"{w.ex}"</span>
+          <SpeakBtn text={w.ex} rate={0.93} size={18} sentence/>
+        </div>
+        {w.exZh&&<div style={{fontSize:15,color:C.blue+"cc",lineHeight:1.7,marginTop:4,paddingLeft:2}}>
+          {w.exZh}
+        </div>}
+      </div>
+      <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>{unit&&<span style={pill(C.blue,10)}>{unit.label} {unit.zh}</span>}<span style={pill(C.textDim,10)}>複習{sd.reps}次</span>{sd.reps>0&&<span style={pill(C.textDim,10)}>間隔{sd.interval}天</span>}{sd.nextReview>Date.now()&&<span style={pill(C.purple,10)}>下次{Math.ceil((sd.nextReview-Date.now())/86400000)}天後</span>}</div>
+    </div>}
+  </div>);
+});
+
 export default function App(){
   const[tab,setTab]=useState("book");
+  const[ttsState,setTtsState]=useState(()=>({...ttsCfg}));
   const[srs,setSRS]=useState(()=>{try{const s=JSON.parse(localStorage.getItem("ielts_srs")||"{}");const f=initSRS();return Object.fromEntries(Object.entries(f).map(([k,v])=>[k,s[k]??v]));}catch{return initSRS();}});
   const[starred,setStarred]=useState(()=>{try{return JSON.parse(localStorage.getItem("ielts_starred")||"{}");}catch{return {};}});
   const[search,setSearch]=useState("");
@@ -2239,25 +2351,34 @@ export default function App(){
     if(def){ setAchPopup(def); setTimeout(()=>setAchPopup(null),2500); }
   };
 
+  // Side effects (popups/floats) run outside the setState updater so they fire exactly once
   const earnXP=(amount)=>{
-    setPlayerXP(prev=>{
-      const newXP=prev+amount;
-      const oldLv=getLevel(prev); const newLv=getLevel(newXP);
-      if(newLv>oldLv){ addFloat(`LEVEL UP! Lv.${newLv}`,"#a78bfa",26,45); }
-      if(newLv>=3) unlockAch("lvl3");
-      if(newLv>=5) unlockAch("lvl5");
-      if(newLv>=10) unlockAch("lvl10");
-      return newXP;
-    });
+    const newXP=playerXP+amount;
+    const oldLv=getLevel(playerXP); const newLv=getLevel(newXP);
+    setPlayerXP(newXP);
+    if(newLv>oldLv){ addFloat(`LEVEL UP! Lv.${newLv}`,"#a78bfa",26,45); }
+    if(newLv>=3) unlockAch("lvl3");
+    if(newLv>=5) unlockAch("lvl5");
+    if(newLv>=10) unlockAch("lvl10");
   };
   const dueCount=WORDS.filter(w=>srs[w.id].nextReview<=Date.now()).length;
   const masteredCount=WORDS.filter(w=>srs[w.id].reps>=3).length;
 
-  const startReview=useCallback(()=>{const due=shuffle(WORDS.filter(w=>srs[w.id].nextReview<=Date.now()));setReviewQueue(due);setRIdx(0);setRPhase(due.length>0?"q":"empty");setRStats({correct:0,total:0});},[srs]);
+  const startReview=useCallback(()=>{
+    const due=shuffle(WORDS.filter(w=>srs[w.id].nextReview<=Date.now()));
+    setReviewQueue(due);setRIdx(0);setRPhase(due.length>0?"q":"empty");
+    setROpts(due.length>0?getOptions(due[0]):[]);setRSelected(null);
+    setRStats({correct:0,total:0});
+  },[srs]);
   useEffect(()=>{if(tab==="review")startReview();},[tab]);
-  useEffect(()=>{if(reviewQueue.length>0&&rIdx<reviewQueue.length&&rPhase==="q"){setROpts(getOptions(reviewQueue[rIdx]));setRSelected(null);}},[rIdx,reviewQueue,rPhase]);
   const handleRA=opt=>{const w=reviewQueue[rIdx];setRSelected(opt.id);setRPhase("a");setRStats(p=>({correct:p.correct+(opt.id===w.id?1:0),total:p.total+1}));};
-  const handleScore=score=>{const w=reviewQueue[rIdx];setSRS(p=>({...p,[w.id]:updateSRS(p[w.id],score)}));const n=rIdx+1;if(n>=reviewQueue.length)setRPhase("done");else{setRIdx(n);setRPhase("q");}};
+  const handleScore=score=>{
+    const w=reviewQueue[rIdx];
+    setSRS(p=>({...p,[w.id]:updateSRS(p[w.id],score)}));
+    const n=rIdx+1;
+    if(n>=reviewQueue.length){setRPhase("done");}
+    else{setRIdx(n);setROpts(getOptions(reviewQueue[n]));setRSelected(null);setRPhase("q");}
+  };
 
   const startGame=useCallback(()=>{
     clearInterval(timerRef.current);
@@ -2271,7 +2392,7 @@ export default function App(){
     setGame({pool,idx:0,playerHP:100,enemyHP:500,score:0,streak:0,maxStreak:0,phase:"q",opts:getOptions(pool[0]),selected:null,timeLeft:40,finished:false,xpEarned:0});
     setFloats([]);
   },[gameUnit]);
-  useEffect(()=>{if(!game||game.phase!=="q"||game.finished){clearInterval(timerRef.current);return;}clearInterval(timerRef.current);timerRef.current=setInterval(()=>setGame(g=>{if(!g||g.phase!=="q")return g;if(g.timeLeft<=1){clearInterval(timerRef.current);return{...g,timeLeft:0,playerHP:Math.max(0,g.playerHP-18),streak:0,phase:"timeout"};}return{...g,timeLeft:g.timeLeft-1};}),1000);return()=>clearInterval(timerRef.current);},[game?.idx,game?.phase]);
+  useEffect(()=>{if(!game||game.phase!=="q"||game.finished){clearInterval(timerRef.current);return;}clearInterval(timerRef.current);timerRef.current=setInterval(()=>setGame(g=>{if(!g||g.phase!=="q")return g;if(g.timeLeft<=1){clearInterval(timerRef.current);return{...g,timeLeft:0,playerHP:Math.max(0,g.playerHP-TIMEOUT_DMG),streak:0,phase:"timeout"};}return{...g,timeLeft:g.timeLeft-1};}),1000);return()=>clearInterval(timerRef.current);},[game?.idx,game?.phase]);
   const handleGA=opt=>{
     if(!game||game.phase!=="q")return;
     clearInterval(timerRef.current);
@@ -2282,7 +2403,7 @@ export default function App(){
     const isSpeed=game.timeLeft>=30;
     const baseDmg=20+ns*10;
     const dmg=c?(isCrit?baseDmg*2:baseDmg):0;
-    const pDmg=c?0:25;
+    const pDmg=c?0:WRONG_DMG;
     const xpGain=c?(isCrit?30:isSpeed?20:10):0;
     setSRS(p=>({...p,[w.id]:updateSRS(p[w.id],c?2:1)}));
     if(c){
@@ -2302,34 +2423,38 @@ export default function App(){
     }
     setGame(g=>({...g,phase:"a",selected:opt.id,streak:ns,maxStreak:Math.max(g.maxStreak||0,ns),score:g.score+(c?1:0),enemyHP:Math.max(0,g.enemyHP-dmg),playerHP:Math.max(0,g.playerHP-pDmg),xpEarned:(g.xpEarned||0)+xpGain}));
   };
-  const nextGW=()=>{setGame(g=>{
-    if(!g)return g;
-    const n=g.idx+1;
-    const done=n>=g.pool.length||g.playerHP<=0||g.enemyHP<=0;
+  const nextGW=()=>{
+    if(!game)return;
+    const n=game.idx+1;
+    const done=n>=game.pool.length||game.playerHP<=0||game.enemyHP<=0;
     if(done){
-      if(g.score===g.pool.length) unlockAch("perfect");
-      if(g.enemyHP<=0&&g.playerHP<20) unlockAch("survive");
-      return{...g,finished:true};
+      if(game.score===game.pool.length) unlockAch("perfect");
+      if(game.enemyHP<=0&&game.playerHP<20) unlockAch("survive");
+      setGame({...game,finished:true});
+    } else {
+      setGame({...game,idx:n,phase:"q",opts:getOptions(game.pool[n]),selected:null,timeLeft:40});
     }
-    return{...g,idx:n,phase:"q",opts:getOptions(g.pool[n]),selected:null,timeLeft:40};
-  });};
+  };
 
   // Compute activePart and filtered at component level
   const activePart = filterPart==="ALL" ? null : PARTS.find(p=>p.id===filterPart) || null;
   const needLesson = !!(activePart && activePart.lessons.length>0 && filterLesson==="ALL");
 
-  const filtered = WORDS.filter(w=>{
-    // Search filter
-    if(search){
-      const s=search.toLowerCase();
-      if(!w.word.toLowerCase().includes(s)&&!w.zh.includes(search)&&!w.en.toLowerCase().includes(s)) return false;
-    }
-    // Part/Lesson filter
-    if(filterPart==="ALL") return true;
-    if(UNIT_PART[w.unit]!==filterPart) return false;
-    if(filterLesson==="ALL") return true;
-    return w.unit===filterLesson;
-  });
+  const filtered = useMemo(()=>{
+    const s=search.toLowerCase();
+    return WORDS.filter(w=>{
+      // Search filter
+      if(s&&!w.word.toLowerCase().includes(s)&&!w.zh.includes(search)&&!w.en.toLowerCase().includes(s)) return false;
+      // Part/Lesson filter
+      if(filterPart==="ALL") return true;
+      if(UNIT_PART[w.unit]!==filterPart) return false;
+      if(filterLesson==="ALL") return true;
+      return w.unit===filterLesson;
+    });
+  },[search,filterPart,filterLesson]);
+
+  const toggleExpand=useCallback(id=>setExpanded(e=>({...e,[id]:!e[id]})),[]);
+  const toggleStar=useCallback(id=>setStarred(s=>({...s,[id]:!s[id]})),[]);
 
   const renderBook=()=>{
     return(<div>
@@ -2384,39 +2509,10 @@ export default function App(){
       })()}
       {(()=>{
         if(needLesson) return null;
-        return filtered.map(w=>{
-        const sd=srs[w.id];const mastered=sd.reps>=3;const isOpen=expanded[w.id];const due=sd.nextReview<=Date.now();const unit=UNITS.find(u=>u.id===w.unit);
-        return(<div key={w.id} style={cs({borderColor:mastered?C.green+"55":due?C.gold+"44":C.border,cursor:"pointer"})} onClick={()=>setExpanded(e=>({...e,[w.id]:!e[w.id]}))}>
-          <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
-            <div style={{display:"flex",alignItems:"center",gap:4,flexWrap:"wrap"}}>
-              <span style={{fontSize:26,fontWeight:"bold",color:C.text}}>{w.word}</span>
-              <SpeakBtn text={w.word} rate={0.8} size={22}/>
-              <span style={{fontSize:14,color:C.goldDim}}>{w.pos}</span>
-              {mastered&&<span style={{fontSize:12,color:C.green}}>✓熟練</span>}
-              {due&&!mastered&&<span style={{fontSize:12,color:C.gold}}>⏰待複習</span>}
-            </div>
-            <div style={{display:"flex",gap:5,alignItems:"center"}}>
-              <span style={pill(w.diff>=4?C.red:w.diff>=3?C.gold:C.green,13)}>{"★".repeat(w.diff)}</span>
-              <button onClick={e=>{e.stopPropagation();setStarred(s=>({...s,[w.id]:!s[w.id]}));}} style={{background:"none",border:"none",color:starred[w.id]?C.gold:C.textFaint,fontSize:22,cursor:"pointer",padding:0,lineHeight:1}}>{starred[w.id]?"★":"☆"}</button>
-            </div>
-          </div>
-          <div style={{fontSize:15,color:C.textDim,marginTop:2}}>{w.ph}</div>
-          <div style={{fontSize:20,color:C.gold,marginTop:6,fontWeight:"600"}}>{w.zh}</div>
-          {isOpen&&<div style={{marginTop:10,paddingTop:10,borderTop:`1px solid ${C.border}`}}>
-            <div style={{fontSize:17,color:C.text,lineHeight:1.7,marginBottom:10}}>{w.en}</div>
-            <div style={{marginBottom:10}}>
-              <div style={{fontSize:15,color:C.textDim,fontStyle:"italic",lineHeight:1.7,display:"flex",alignItems:"flex-start",gap:4}}>
-                <span style={{flex:1}}>"{w.ex}"</span>
-                <SpeakBtn text={w.ex} rate={0.85} size={18}/>
-              </div>
-              {w.exZh&&<div style={{fontSize:15,color:C.blue+"cc",lineHeight:1.7,marginTop:4,paddingLeft:2}}>
-                {w.exZh}
-              </div>}
-            </div>
-            <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>{unit&&<span style={pill(C.blue,10)}>{unit.label} {unit.zh}</span>}<span style={pill(C.textDim,10)}>複習{sd.reps}次</span>{sd.reps>0&&<span style={pill(C.textDim,10)}>間隔{sd.interval}天</span>}{sd.nextReview>Date.now()&&<span style={pill(C.purple,10)}>下次{Math.ceil((sd.nextReview-Date.now())/86400000)}天後</span>}</div>
-          </div>}
-        </div>);
-      })
+        return filtered.map(w=>(
+          <WordCard key={w.id} w={w} sd={srs[w.id]} starred={!!starred[w.id]} open={!!expanded[w.id]}
+            onToggle={toggleExpand} onStar={toggleStar}/>
+        ));
       })()}
     </div>
     );
@@ -2686,7 +2782,6 @@ export default function App(){
       </div>
       <div style={{fontSize:14,color:C.gold,marginBottom:12}}>各 Part 進度</div>
       {PARTS.map(pt=>{
-        const allLessons=pt.lessons.length>0?pt.lessons.map(l=>l.id):[pt.id.replace("P","U0").replace("P1","").trim()];
         const ptWords=WORDS.filter(w=>UNIT_PART[w.unit]===pt.id||w.unit===pt.id);
         if(ptWords.length===0)return null;
         const ptM=ptWords.filter(w=>srs[w.id].reps>=3).length;
@@ -2720,7 +2815,33 @@ export default function App(){
     </div>);
   };
 
-  const TABS=[{id:"book",icon:"📖",label:"單字書"},{id:"review",icon:"🔁",label:`複習${dueCount>0?` (${dueCount})`:""}`},{id:"game",icon:"⚔️",label:"攻城"},{id:"stats",icon:"📊",label:"統計"}];
+  const renderSettings=()=>{
+    const optBtn=(active,onClick,label,key)=>(
+      <button key={key} onClick={onClick} style={{...pill(active?C.gold:C.textDim,14),cursor:"pointer",padding:"8px 16px",fontWeight:active?"bold":"normal",fontFamily:"Georgia,serif"}}>{label}</button>
+    );
+    const speedLabel=s=>s===1?"1 正常":`${s}`;
+    return(<div>
+      <div style={cs({marginBottom:14})}>
+        <div style={{fontSize:15,color:C.gold,fontWeight:"bold",marginBottom:4}}>朗讀速度</div>
+        <div style={{fontSize:12,color:C.textDim,marginBottom:12}}>單字與例句都會套用</div>
+        <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+          {SPEED_OPTIONS.map(s=>optBtn(ttsState.speed===s,()=>setTtsState(saveTtsCfg({speed:s})),speedLabel(s),s))}
+        </div>
+      </div>
+      <div style={cs({marginBottom:14})}>
+        <div style={{fontSize:15,color:C.gold,fontWeight:"bold",marginBottom:4}}>例句重複次數</div>
+        <div style={{fontSize:12,color:C.textDim,marginBottom:12}}>點例句的 🔈 時，連續唸幾次（單字只唸一次）</div>
+        <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+          {REPEAT_OPTIONS.map(n=>optBtn(ttsState.repeat===n,()=>setTtsState(saveTtsCfg({repeat:n})),`${n} 次`,n))}
+        </div>
+      </div>
+      <button onClick={()=>speak("Parents always try their best to accommodate the desires of their progeny.",0.93,{repeat:ttsState.repeat})}
+        style={{...btn(C.gold),width:"100%",padding:"13px"}}>▶ 試聽例句</button>
+      <div style={{fontSize:12,color:C.textDim,textAlign:"center",marginTop:10}}>目前：速度 {speedLabel(ttsState.speed)} ・ 重複 {ttsState.repeat} 次</div>
+    </div>);
+  };
+
+  const TABS=[{id:"book",icon:"📖",label:"單字書"},{id:"review",icon:"🔁",label:`複習${dueCount>0?` (${dueCount})`:""}`},{id:"game",icon:"⚔️",label:"攻城"},{id:"stats",icon:"📊",label:"統計"},{id:"settings",icon:"⚙️",label:"設定"}];
   return(
     <div style={{fontFamily:"Georgia,serif",background:C.bg,minHeight:"100dvh",color:C.text,maxWidth:500,margin:"0 auto"}}>
       {/* Global mobile resets injected once */}
@@ -2746,6 +2867,7 @@ export default function App(){
         {tab==="review"&&renderReview()}
         {tab==="game"&&renderGame()}
         {tab==="stats"&&renderStats()}
+        {tab==="settings"&&renderSettings()}
       </div>
     </div>
   );
